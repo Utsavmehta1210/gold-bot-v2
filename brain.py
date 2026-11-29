@@ -11,6 +11,8 @@ def new_state():
         "last_sweep_time_15m": 0,
         "last_bos_time_5m": 0,
         "last_signal_side": None,
+        "last_signal_time": 0,
+        "last_entry": 0,
     }
 
 def get_data(ticker, interval="15m", period="5d"):
@@ -143,7 +145,6 @@ def analyze(ticker, state=None):
             print(f"✅ {ticker} FRESH SETUP READY")
             state["wait_fresh"] = False
 
-    # LOOSE = 2/4 Pass, STRICT Bot ma check thase 4/4
     if passed < 2:
         print(f"❌ {ticker} Filter Fail - {passed}/4")
         return None, state

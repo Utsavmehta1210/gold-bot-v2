@@ -5,7 +5,7 @@ import requests
 import asyncio
 from telegram import Update
 from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes
-from brain import analyze, get_data, check_bos
+from brain import analyze, get_data, check_bos, new_state, record_sl
 import os
 from datetime import datetime, time as dtime
 import pytz
@@ -13,7 +13,6 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "PASTE_YAHAN_APNA_TOKEN")
 
-# --- RENDER FREE WEB SERVICE KE LIYE PORT FIX ---
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
@@ -29,7 +28,6 @@ def keep_alive():
     server.serve_forever()
 
 threading.Thread(target=keep_alive, daemon=True).start()
-# --- PORT FIX KHATAM ---
 
 SYMBOLS = {
     "GOLD": "GC=F",
@@ -40,13 +38,11 @@ SYMBOLS = {
 
 active_trades = {name: None for name in SYMBOLS}
 daily_trades = {name: [] for name in SYMBOLS}
+# ===== NAVU - HAR SYMBOL MATE ALAG STATE - SL PACHHI FRESH SETUP MATE =====
+STATES = {name: new_state() for name in SYMBOLS}
 CHAT_IDS = set()
-
-# UPDATE 1: GOLD wala msg fix ke liye BOT_LOOP
 BOT_LOOP = None
-
-# FIX 2: Deploy pe bhi LOOSE hi rahe, taaki baar-baar /mode loose na likhna pade
-MODE = "LOOSE"
+MODE = "LOOSE"  # LOOSE = 3/4 Filter Pass, STRICT = 4/4 Pass
 
 def is_nifty_market_open():
     try:
@@ -59,51 +55,24 @@ def is_nifty_market_open():
     except:
         return True
 
-def loose_analyze(ticker):
-    # FIX 1: LOOSE ka matlab - Bias se match na ho to bhi Signal do, ruko mat
-    df_1h = get_data(ticker, interval="1h", period="15d")
-    df_5m = get_data(ticker, interval="5m", period="2d")
-    if df_1h is None or df_5m is None:
-        return None
-    bias = "BULLISH" if float(df_1h['Close'].iloc[-1]) > float(df_1h['Close'].iloc[-20]) else "BEARISH"
-    bos_5m = check_bos(df_5m)
-    if bos_5m is None:
-        bos_5m = bias
-    # Agar 5m alag hai to 5m ko hi Bias maan lo - Signal rukega nahi
-    if bos_5m != bias:
-        bias = bos_5m
-    entry = float(df_5m['Close'].iloc[-1])
-    if bias == "BULLISH":
-        sl = float(df_5m['Low'].iloc[-5:].min())
-        risk = entry - sl
-        if risk <= 0:
-            return None
-        target = entry + (risk * 3)
-        side = "LONG"
-    else:
-        sl = float(df_5m['High'].iloc[-5:].max())
-        risk = sl - entry
-        if risk <= 0:
-            return None
-        target = entry - (risk * 3)
-        side = "SHORT"
-    sl_pct = abs(entry - sl) / entry * 100
-    tp_pct = abs(target - entry) / entry * 100
-    if sl_pct > 1.5:
-        return None
-    print(f"LOOSE SIGNAL {ticker} {side} @ {entry}")
-    return {"side": side, "bias": bias, "entry": entry, "sl": sl, "target": target, "sl_pct": sl_pct, "tp_pct": tp_pct}
-
 def format_signal(name, sig):
     mode_txt = "LOOSE" if MODE == "LOOSE" else "STRICT"
+    f = sig.get("filters", {})
+    # Have Sachu Lakhshe - Je Pass che e ✅, Je Fail che e ❌ - Juthu ALL PASS nahi
+    sweep_txt = "✅" if f.get("sweep") == sig['bias'] else "❌"
+    ob_txt = "✅" if f.get("ob") else "❌"
+    fvg_txt = "✅" if f.get("fvg") else "❌"
+    bos_txt = "✅" if f.get("bos") == sig['bias'] else "❌"
+    strong = "STRONG" if f.get("passed", 0) >= 4 else "LOOSE"
     return (
-        f"🔥 STRONG {sig['side']} - {name} - ALL FILTER PASS 🔥\n"
+        f"🔥 {strong} {sig['side']} - {name} 🔥\n"
         f"Mode: {mode_txt}\n\n"
         f"Bias (1H): {sig['bias']}\n"
-        f"15m Sweep: ✅\n"
-        f"15m OB: ✅\n"
-        f"15m FVG: ✅\n"
-        f"5m BOS: ✅\n\n"
+        f"15m Sweep: {sweep_txt}\n"
+        f"15m OB: {ob_txt}\n"
+        f"15m FVG: {fvg_txt}\n"
+        f"5m BOS: {bos_txt}\n"
+        f"Pass: {f.get('passed', '?')}/4\n\n"
         f"Entry: {sig['entry']:.2f}\n"
         f"SL: {sig['sl']:.2f} (-{sig['sl_pct']:.2f}%)\n"
         f"Target: {sig['target']:.2f} (+{sig['tp_pct']:.2f}%) (1:3)"
@@ -129,7 +98,6 @@ def make_report():
     txt += f"TOTAL:\nWin: {total_wins} | Loss: {total_losses}\nWin %: {total_win_pct:.1f}%\nPnL: {total_pnl:+.2f}%"
     return txt
 
-# UPDATE 2: Scanner se msg bhejne ka safe tarika - GOLD wala fix
 def send_to_all(app, msg):
     if not CHAT_IDS:
         print(f"SEND SKIP - CHAT_IDS khali hai, msg: {msg[:50]}")
@@ -166,7 +134,8 @@ async def price_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     CHAT_IDS.add(update.effective_chat.id)
     active = [k for k,v in active_trades.items() if v is not None]
-    txt = f"Bot ON hai ✅\nMode: {MODE}\nScanner chal raha hai...\nActive Trades: {active if active else 'Koi nahi, Setup ka wait ho raha hai'}\nChat IDs: {len(CHAT_IDS)} | BOT_LOOP: {'OK' if BOT_LOOP is not None else 'FAIL ❌'}"
+    waiting = [k for k,v in STATES.items() if v.get("wait_fresh")]
+    txt = f"Bot ON hai ✅\nMode: {MODE}\nScanner chal raha hai...\nActive Trades: {active if active else 'Koi nahi'}\nSL pachhi Fresh Setup Wait: {waiting if waiting else 'Koi nahi'}\nChat IDs: {len(CHAT_IDS)} | BOT_LOOP: {'OK' if BOT_LOOP is not None else 'FAIL ❌'}"
     await update.message.reply_text(txt)
 
 async def testtrade_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -177,25 +146,15 @@ async def why_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     CHAT_IDS.add(update.effective_chat.id)
     txt = f"🔍 WHY NO SIGNAL? | Mode: {MODE}\n\n"
     for name, ticker in SYMBOLS.items():
-        df_1h = get_data(ticker, interval="1h", period="15d")
-        df_15m = get_data(ticker, interval="15m", period="5d")
-        df_5m = get_data(ticker, interval="5m", period="2d")
-        if df_1h is None or df_15m is None or df_5m is None:
-            txt += f"{name}: DATA FAIL ❌\n\n"
-            continue
-        bias = "BULLISH" if float(df_1h['Close'].iloc[-1]) > float(df_1h['Close'].iloc[-20]) else "BEARISH"
-        b15 = check_bos(df_15m)
-        b5 = check_bos(df_5m)
-        txt += f"{name}: Bias={bias} | 15m={b15} | 5m={b5}\n"
-        if MODE == "LOOSE":
-            txt += f"  -> LOOSE me Signal banna chahiye ✅ (5m ko follow karega)\n\n"
+        # Brain nu j analyze vapro, pan state vina - khali check mate
+        sig, _ = analyze(ticker, STATES[name])
+        if sig:
+            txt += f"{name}: SIGNAL BANNA CHAHIYE ✅ {sig['side']} Pass {sig['filters']['passed']}/4\n\n"
         else:
-            if b15 != bias:
-                txt += f"  -> Ruka: 15m BOS Bias se match nahi\n\n"
-            elif b5 != bias:
-                txt += f"  -> Ruka: 5m BOS Bias se match nahi\n\n"
+            if STATES[name].get("wait_fresh"):
+                txt += f"{name}: ⏳ Ruka: SL pachhi Fresh Setup no wait - Nava Sweep + Nava BOS joiye\n\n"
             else:
-                txt += f"  -> SIGNAL BANNA CHAHIYE ✅\n\n"
+                txt += f"{name}: ❌ Filter Fail / SL moto / Setup nathi\n\n"
     await update.message.reply_text(txt)
 
 async def reset_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -203,6 +162,7 @@ async def reset_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     for name in SYMBOLS:
         daily_trades[name] = []
         active_trades[name] = None
+        STATES[name] = new_state()
     await update.message.reply_text("✅ Report saaf ho gaya. Ab se sirf Real Trades gine jayenge.")
 
 async def mode_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -211,25 +171,25 @@ async def mode_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     args = context.args
     if args and args[0].lower() in ["loose", "strict"]:
         MODE = args[0].upper()
-        await update.message.reply_text(f"✅ Mode badal gaya: {MODE}\nLOOSE = jaldi signal, sirf 5m BOS\nSTRICT = pakka signal, 15m + 5m dono")
+        await update.message.reply_text(f"✅ Mode badal gaya: {MODE}\nLOOSE = 3/4 Filter Pass\nSTRICT = 4/4 Filter Pass")
     else:
-        await update.message.reply_text(f"Current Mode: {MODE}\n\nBadalne ke liye likh:\n/mode loose - jaldi signal ke liye\n/mode strict - pakka signal ke liye")
+        await update.message.reply_text(f"Current Mode: {MODE}\n\nBadalne ke liye likh:\n/mode loose - 3/4 filter\n/mode strict - 4/4 filter")
 
-# UPDATE 3: /scan add kiya - pehle tha hi nahi isliye reply nahi aata tha
 async def scan_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     CHAT_IDS.add(update.effective_chat.id)
     await update.message.reply_text("🔍 Scan shuru... GOLD / BTC dekh raha hu, 15 sec ruk ja")
     for name in ["GOLD", "BTC"]:
         ticker = SYMBOLS[name]
         try:
-            if MODE == "LOOSE":
-                sig = loose_analyze(ticker)
-            else:
-                sig = analyze(ticker)
+            sig, new_st = analyze(ticker, STATES[name])
+            STATES[name] = new_st
             if sig:
                 await update.message.reply_text(format_signal(name, sig))
             else:
-                await update.message.reply_text(f"{name}: Abhi Setup nahi bana ❌")
+                if STATES[name].get("wait_fresh"):
+                    await update.message.reply_text(f"{name}: ⏳ SL pachhi Fresh Setup no wait che")
+                else:
+                    await update.message.reply_text(f"{name}: Abhi Setup nahi bana ❌")
         except Exception as e:
             await update.message.reply_text(f"{name}: Error - {e}")
     await update.message.reply_text("✅ Scan khatam")
@@ -238,15 +198,10 @@ def get_live_price(ticker):
     try:
         df = yf.download(ticker, interval="1m", period="1d", progress=False, auto_adjust=True)
         if df is not None and len(df) > 0:
-            if hasattr(df.columns, "get_level_values"):
-                try:
-                    import pandas as pd
-                    if isinstance(df.columns, pd.MultiIndex):
-                        df.columns = df.columns.get_level_values(0)
-                except:
-                    pass
+            if isinstance(df.columns, pd.MultiIndex):
+                import pandas as pd
+                df.columns = df.columns.get_level_values(0)
             price = float(df['Close'].iloc[-1])
-            print(f"Price {ticker} from yfinance: {price}")
             return price
     except Exception as e:
         print(f"yfinance fail {ticker}: {e}")
@@ -257,14 +212,12 @@ def get_live_price(ticker):
         r = requests.get(url, headers=headers, timeout=10)
         result = r.json()['chart']['result'][0]
         price = float(result['meta']['regularMarketPrice'])
-        print(f"Price {ticker} from Yahoo API: {price}")
         return price
     except Exception as e:
         print(f"Yahoo API fail {ticker}: {e}")
     try:
         t = yf.Ticker(ticker)
         price = float(t.fast_info['lastPrice'])
-        print(f"Price {ticker} from fast_info: {price}")
         return price
     except Exception as e:
         print(f"fast_info fail {ticker}: {e}")
@@ -273,8 +226,9 @@ def get_live_price(ticker):
 def scanner_loop(app):
     while True:
         try:
-            print(f"Scanner tick... CHAT_IDS={CHAT_IDS} MODE={MODE} BOT_LOOP={'OK' if BOT_LOOP else 'None'}")
+            print(f"Scanner tick... CHAT_IDS={CHAT_IDS} MODE={MODE}")
             for name, ticker in SYMBOLS.items():
+                # ===== ACTIVE TRADE CHECK =====
                 if active_trades[name] is not None:
                     trade = active_trades[name]
                     price = get_live_price(ticker)
@@ -302,13 +256,26 @@ def scanner_loop(app):
                         emoji = "✅" if hit == "TP" else "❌"
                         msg = f"{emoji} {hit} HIT - {trade['side']} - {name} {emoji}\nPnL: {pnl:+.2f}%"
                         send_to_all(app, msg)
+                        # ===== SABSE MOTO FIX - SL LAGYA PACHHI FRESH SETUP =====
+                        if hit == "SL":
+                            # TP pachhi to nava Trade mate Fresh ni jarur nathi, SL pachhi j che
+                            STATES[name] = record_sl(STATES[name], trade['side'])
+                            send_to_all(app, f"⏳ {name} - SL pachhi Fresh Setup no wait che. Nava Sweep + Nava BOS aavse tyare j nava Signal aavse. Time nahi, Setup.")
+                        else:
+                            # TP pachhi pan thodu wait - same side dobara nahi
+                            STATES[name]["last_signal_side"] = trade['side']
                     continue
+
                 if name in ["NIFTY", "BANKNIFTY"] and not is_nifty_market_open():
                     continue
-                if MODE == "LOOSE":
-                    sig = loose_analyze(ticker)
-                else:
-                    sig = analyze(ticker)
+
+                # ===== NAVA SIGNAL - HAVE BRAIN J KAHE E J - LOOSE_ANALYZE HATAVI DIDHU =====
+                sig, new_st = analyze(ticker, STATES[name])
+                STATES[name] = new_st
+                # STRICT mode me 4/4 joie, LOOSE me 3/4 - Brain ma 3/4 check che, ahiya STRICT filter
+                if sig and MODE == "STRICT" and sig['filters']['passed'] < 4:
+                    print(f"{name} STRICT me skip - {sig['filters']['passed']}/4")
+                    continue
                 if sig:
                     active_trades[name] = sig
                     msg = format_signal(name, sig)

@@ -5,7 +5,7 @@ import requests
 import asyncio
 from telegram import Update
 from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes
-from brain import analyze, get_data, check_bos, new_state, record_sl
+from brain import analyze, get_data, check_bos, check_sweep, check_ob, check_fvg, new_state, record_sl
 import os
 from datetime import datetime, time as dtime
 import pytz
@@ -38,11 +38,10 @@ SYMBOLS = {
 
 active_trades = {name: None for name in SYMBOLS}
 daily_trades = {name: [] for name in SYMBOLS}
-# ===== NAVU - HAR SYMBOL MATE ALAG STATE - SL PACHHI FRESH SETUP MATE =====
 STATES = {name: new_state() for name in SYMBOLS}
 CHAT_IDS = set()
 BOT_LOOP = None
-MODE = "LOOSE"  # LOOSE = 3/4 Filter Pass, STRICT = 4/4 Pass
+MODE = "LOOSE"
 
 def is_nifty_market_open():
     try:
@@ -58,7 +57,6 @@ def is_nifty_market_open():
 def format_signal(name, sig):
     mode_txt = "LOOSE" if MODE == "LOOSE" else "STRICT"
     f = sig.get("filters", {})
-    # Have Sachu Lakhshe - Je Pass che e ✅, Je Fail che e ❌ - Juthu ALL PASS nahi
     sweep_txt = "✅" if f.get("sweep") == sig['bias'] else "❌"
     ob_txt = "✅" if f.get("ob") else "❌"
     fvg_txt = "✅" if f.get("fvg") else "❌"
@@ -146,15 +144,23 @@ async def why_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     CHAT_IDS.add(update.effective_chat.id)
     txt = f"🔍 WHY NO SIGNAL? | Mode: {MODE}\n\n"
     for name, ticker in SYMBOLS.items():
-        # Brain nu j analyze vapro, pan state vina - khali check mate
-        sig, _ = analyze(ticker, STATES[name])
-        if sig:
-            txt += f"{name}: SIGNAL BANNA CHAHIYE ✅ {sig['side']} Pass {sig['filters']['passed']}/4\n\n"
+        df_1h = get_data(ticker, interval="1h", period="15d")
+        df_15m = get_data(ticker, interval="15m", period="5d")
+        df_5m = get_data(ticker, interval="5m", period="2d")
+        if df_1h is None or df_15m is None or df_5m is None:
+            txt += f"{name}: DATA FAIL ❌\n\n"
+            continue
+        bias = "BULLISH" if float(df_1h['Close'].iloc[-1]) > float(df_1h['Close'].iloc[-20]) else "BEARISH"
+        sweep, _ = check_sweep(df_15m)
+        ob = check_ob(df_15m, bias)
+        fvg = check_fvg(df_15m, bias)
+        bos = check_bos(df_5m)
+        txt += f"{name}: Bias {bias}\n"
+        txt += f" Sweep:{'✅' if sweep==bias else '❌'} OB:{'✅' if ob else '❌'} FVG:{'✅' if fvg else '❌'} BOS:{'✅' if bos==bias else '❌'}\n"
+        if STATES[name].get("wait_fresh"):
+            txt += f" ⏳ SL pachhi Fresh Wait\n\n"
         else:
-            if STATES[name].get("wait_fresh"):
-                txt += f"{name}: ⏳ Ruka: SL pachhi Fresh Setup no wait - Nava Sweep + Nava BOS joiye\n\n"
-            else:
-                txt += f"{name}: ❌ Filter Fail / SL moto / Setup nathi\n\n"
+            txt += f" -> 2/4 Pass joie\n\n"
     await update.message.reply_text(txt)
 
 async def reset_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -171,9 +177,9 @@ async def mode_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     args = context.args
     if args and args[0].lower() in ["loose", "strict"]:
         MODE = args[0].upper()
-        await update.message.reply_text(f"✅ Mode badal gaya: {MODE}\nLOOSE = 3/4 Filter Pass\nSTRICT = 4/4 Filter Pass")
+        await update.message.reply_text(f"✅ Mode badal gaya: {MODE}\nLOOSE = 2/4 Filter Pass\nSTRICT = 4/4 Filter Pass")
     else:
-        await update.message.reply_text(f"Current Mode: {MODE}\n\nBadalne ke liye likh:\n/mode loose - 3/4 filter\n/mode strict - 4/4 filter")
+        await update.message.reply_text(f"Current Mode: {MODE}\n\nBadalne ke liye likh:\n/mode loose - 2/4 filter\n/mode strict - 4/4 filter")
 
 async def scan_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     CHAT_IDS.add(update.effective_chat.id)
@@ -198,8 +204,8 @@ def get_live_price(ticker):
     try:
         df = yf.download(ticker, interval="1m", period="1d", progress=False, auto_adjust=True)
         if df is not None and len(df) > 0:
+            import pandas as pd
             if isinstance(df.columns, pd.MultiIndex):
-                import pandas as pd
                 df.columns = df.columns.get_level_values(0)
             price = float(df['Close'].iloc[-1])
             return price
@@ -228,7 +234,6 @@ def scanner_loop(app):
         try:
             print(f"Scanner tick... CHAT_IDS={CHAT_IDS} MODE={MODE}")
             for name, ticker in SYMBOLS.items():
-                # ===== ACTIVE TRADE CHECK =====
                 if active_trades[name] is not None:
                     trade = active_trades[name]
                     price = get_live_price(ticker)
@@ -256,23 +261,16 @@ def scanner_loop(app):
                         emoji = "✅" if hit == "TP" else "❌"
                         msg = f"{emoji} {hit} HIT - {trade['side']} - {name} {emoji}\nPnL: {pnl:+.2f}%"
                         send_to_all(app, msg)
-                        # ===== SABSE MOTO FIX - SL LAGYA PACHHI FRESH SETUP =====
                         if hit == "SL":
-                            # TP pachhi to nava Trade mate Fresh ni jarur nathi, SL pachhi j che
                             STATES[name] = record_sl(STATES[name], trade['side'])
                             send_to_all(app, f"⏳ {name} - SL pachhi Fresh Setup no wait che. Nava Sweep + Nava BOS aavse tyare j nava Signal aavse. Time nahi, Setup.")
                         else:
-                            # TP pachhi pan thodu wait - same side dobara nahi
                             STATES[name]["last_signal_side"] = trade['side']
                     continue
-
                 if name in ["NIFTY", "BANKNIFTY"] and not is_nifty_market_open():
                     continue
-
-                # ===== NAVA SIGNAL - HAVE BRAIN J KAHE E J - LOOSE_ANALYZE HATAVI DIDHU =====
                 sig, new_st = analyze(ticker, STATES[name])
                 STATES[name] = new_st
-                # STRICT mode me 4/4 joie, LOOSE me 3/4 - Brain ma 3/4 check che, ahiya STRICT filter
                 if sig and MODE == "STRICT" and sig['filters']['passed'] < 4:
                     print(f"{name} STRICT me skip - {sig['filters']['passed']}/4")
                     continue

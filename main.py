@@ -185,12 +185,23 @@ async def scan_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     CHAT_IDS.add(update.effective_chat.id)
     await update.message.reply_text("🔍 Scan shuru... GOLD / BTC dekh raha hu, 15 sec ruk ja")
     for name in ["GOLD", "BTC"]:
+        if active_trades[name] is not None:
+            await update.message.reply_text(f"{name}: Active Trade chale che, navu nahi banavu ✅")
+            continue
         ticker = SYMBOLS[name]
         try:
             sig, new_st = analyze(ticker, STATES[name])
             STATES[name] = new_st
             if sig:
+                # Duplicate check - TP pachhi e j Entry to Skip
+                if time.time() - STATES[name].get("last_signal_time", 0) < 1800:
+                    if abs(sig['entry'] - STATES[name].get("last_entry", 0)) / sig['entry'] < 0.005:
+                        await update.message.reply_text(f"{name}: ⏳ TP pachhi e j Entry che, Duplicate Skip")
+                        continue
                 await update.message.reply_text(format_signal(name, sig))
+                active_trades[name] = sig
+                STATES[name]["last_signal_time"] = time.time()
+                STATES[name]["last_entry"] = sig['entry']
             else:
                 if STATES[name].get("wait_fresh"):
                     await update.message.reply_text(f"{name}: ⏳ SL pachhi Fresh Setup no wait che")
@@ -261,11 +272,14 @@ def scanner_loop(app):
                         emoji = "✅" if hit == "TP" else "❌"
                         msg = f"{emoji} {hit} HIT - {trade['side']} - {name} {emoji}\nPnL: {pnl:+.2f}%"
                         send_to_all(app, msg)
+                        STATES[name]["last_signal_time"] = time.time()
+                        STATES[name]["last_entry"] = trade['entry']
                         if hit == "SL":
                             STATES[name] = record_sl(STATES[name], trade['side'])
                             send_to_all(app, f"⏳ {name} - SL pachhi Fresh Setup no wait che. Nava Sweep + Nava BOS aavse tyare j nava Signal aavse. Time nahi, Setup.")
                         else:
                             STATES[name]["last_signal_side"] = trade['side']
+                            send_to_all(app, f"⏳ {name} - TP pachhi 30 min Cooldown. E j Setup paachu nahi aavse.")
                     continue
                 if name in ["NIFTY", "BANKNIFTY"] and not is_nifty_market_open():
                     continue
@@ -275,7 +289,14 @@ def scanner_loop(app):
                     print(f"{name} STRICT me skip - {sig['filters']['passed']}/4")
                     continue
                 if sig:
+                    # DUPLICATE FIX - TP pachhi 30 min ma e j Entry to Skip
+                    if time.time() - STATES[name].get("last_signal_time", 0) < 1800:
+                        if abs(sig['entry'] - STATES[name].get("last_entry", 0)) / sig['entry'] < 0.005:
+                            print(f"{name} Duplicate Skip - TP pachhi e j Entry")
+                            continue
                     active_trades[name] = sig
+                    STATES[name]["last_signal_time"] = time.time()
+                    STATES[name]["last_entry"] = sig['entry']
                     msg = format_signal(name, sig)
                     print(f"SENDING SIGNAL {name} to {CHAT_IDS}")
                     send_to_all(app, msg)
